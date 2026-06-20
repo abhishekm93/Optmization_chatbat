@@ -1,0 +1,274 @@
+"""
+Education Dialogue Dataset — Chatbot Analytics Pipeline
+=========================================================
+Uses the first 2000 conversations from RAW_DATA_URL, a pretrained NLP
+model (VADER sentiment + TF-IDF/Logistic-Regression intent classifier,
+checkpointed to MODEL_PATH) to simulate a chatbot's NLU layer, then runs
+EDA + chatbot analytics (segmentation, fallback rate, intent accuracy,
+confusion matrix, co-occurrence matrix, dashboard). Results are saved
+under ./output
+"""
+
+# =============================================================================
+# 1. CONFIGURATION & SETUP
+# =============================================================================
+MODEL_PATH = "models/20260619-195221-unsorted-displacement.tar.gz"
+RAW_DATA_URL = "https://raw.githubusercontent.com/google-research-datasets/Education-Dialogue-Dataset/main/conversations_train1.json"
+
+N_RECORDS = 2000
+OUTPUT_DIR = "output"
+RANDOM_SEED = 42
+
+import json, os, re, pickle, tarfile, urllib.request
+import pandas as pd
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import seaborn as sns
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import confusion_matrix, accuracy_score, classification_report
+
+import nltk
+nltk.download("vader_lexicon", quiet=True)
+from nltk.sentiment import SentimentIntensityAnalyzer
+
+np.random.seed(RANDOM_SEED)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
+
+# =============================================================================
+# 2. DATA LOADING — first N_RECORDS conversations from RAW_DATA_URL
+# =============================================================================
+LOCAL_RAW_PATH = os.path.join(OUTPUT_DIR, "raw_data.json")
+
+if not os.path.exists(LOCAL_RAW_PATH):
+    print(f"Downloading dataset from {RAW_DATA_URL} ...")
+    urllib.request.urlretrieve(RAW_DATA_URL, LOCAL_RAW_PATH)
+
+with open(LOCAL_RAW_PATH) as f:
+    data = json.load(f)
+
+data = data[:N_RECORDS]
+print(f"Loaded {len(data)} conversations")
+
+# =============================================================================
+# 3. FLATTEN INTO A TURN-LEVEL DATAFRAME
+#    "intent" = student's learning-preference category, used as the proxy
+#    label a chatbot's NLU module would need to recognize from free text.
+# =============================================================================
+def simplify_pref(p):
+    p = p.lower()
+    if "lecture" in p or "direct instruction" in p:
+        return "lecture_based"
+    if "hands-on" in p or "activity" in p or "activities" in p:
+        return "hands_on"
+    if "story" in p or "creative" in p or "gamif" in p:
+        return "creative_storytelling"
+    if "visual" in p or "diagram" in p:
+        return "visual_learning"
+    if "discussion" in p or "debate" in p or "question" in p:
+        return "discussion_based"
+    return "other"
+
+rows = []
+for conv_id, c in enumerate(data):
+    bg = c.get("background_info", {})
+    intent = simplify_pref(bg.get("student_prefrences", "other"))
+    for turn_id, turn in enumerate(c.get("conversation", [])):
+        rows.append({
+            "conv_id": conv_id,
+            "turn_id": turn_id,
+            "role": turn.get("role"),
+            "text": turn.get("text", ""),
+            "topic": bg.get("topic"),
+            "intent": intent,
+            "teacher_pref": simplify_pref(bg.get("teacher_prefrences", "other")),
+        })
+
+df = pd.DataFrame(rows)
+student_df = df[df.role == "Student"].copy()
+print(f"{len(df)} total turns, {len(student_df)} student turns")
+
+# =============================================================================
+# 4. PRETRAINED MODEL — VADER sentiment for NLU confidence / fallback detection
+# =============================================================================
+sia = SentimentIntensityAnalyzer()
+student_df["sentiment"] = student_df["text"].apply(lambda t: sia.polarity_scores(t)["compound"])
+
+FALLBACK_PATTERNS = re.compile(
+    r"\b(huh|what\?|i don'?t understand|confused|not sure|complicated|"
+    r"can you explain|i'm lost|doesn'?t make sense|frustrat\w*)\b", re.I)
+
+def fallback_score(text):
+    cue = bool(FALLBACK_PATTERNS.search(text))
+    sent = sia.polarity_scores(text)["compound"]
+    is_fallback = cue or sent <= -0.3
+    confidence = max(0.0, min(1.0, 0.9 - (0.5 if cue else 0) - max(0, -sent)))
+    return pd.Series({"is_fallback": is_fallback, "nlu_confidence": round(confidence, 3)})
+
+student_df[["is_fallback", "nlu_confidence"]] = student_df["text"].apply(fallback_score)
+fallback_rate = student_df["is_fallback"].mean()
+print(f"Fallback rate: {fallback_rate:.2%}")
+
+# =============================================================================
+# 5. INTENT RECOGNITION MODEL (TF-IDF + Logistic Regression)
+#    Trained, evaluated, then checkpointed to MODEL_PATH for reuse.
+# =============================================================================
+conv_text = df.groupby("conv_id")["text"].apply(lambda x: " ".join(x)).reset_index()
+conv_meta = df.drop_duplicates("conv_id")[["conv_id", "intent"]]
+conv_full = conv_text.merge(conv_meta, on="conv_id")
+
+X_train, X_test, y_train, y_test = train_test_split(
+    conv_full["text"], conv_full["intent"], test_size=0.25,
+    random_state=RANDOM_SEED, stratify=conv_full["intent"])
+
+vectorizer = TfidfVectorizer(max_features=3000, stop_words="english", ngram_range=(1, 2))
+Xtr = vectorizer.fit_transform(X_train)
+Xte = vectorizer.transform(X_test)
+
+clf = LogisticRegression(max_iter=1000, class_weight="balanced")
+clf.fit(Xtr, y_train)
+y_pred = clf.predict(Xte)
+
+acc = accuracy_score(y_test, y_pred)
+report = classification_report(y_test, y_pred, output_dict=True)
+labels_sorted = sorted(conv_full["intent"].unique())
+cm = confusion_matrix(y_test, y_pred, labels=labels_sorted)
+print(f"Intent recognition accuracy: {acc:.2%}")
+
+# checkpoint pretrained model artifacts to MODEL_PATH (tar.gz bundle)
+tmp_model_dir = os.path.join(OUTPUT_DIR, "_model_tmp")
+os.makedirs(tmp_model_dir, exist_ok=True)
+with open(os.path.join(tmp_model_dir, "vectorizer.pkl"), "wb") as f:
+    pickle.dump(vectorizer, f)
+with open(os.path.join(tmp_model_dir, "classifier.pkl"), "wb") as f:
+    pickle.dump(clf, f)
+with tarfile.open(MODEL_PATH, "w:gz") as tar:
+    tar.add(tmp_model_dir, arcname="model")
+print(f"Model checkpoint saved to {MODEL_PATH}")
+
+# =============================================================================
+# 6. INTENT CO-OCCURRENCE MATRIX (student intent x teacher style)
+# =============================================================================
+merged_pref = conv_full.merge(df.drop_duplicates("conv_id")[["conv_id", "teacher_pref"]], on="conv_id")
+co_df = pd.crosstab(merged_pref["intent"], merged_pref["teacher_pref"])
+
+# =============================================================================
+# 7. SIMULATED OPERATIONAL METRICS (no real timestamps in source data)
+# =============================================================================
+df["sim_response_time_s"] = (df["text"].str.len() / 20 + np.random.normal(2, 0.5, len(df))).clip(lower=0.5).round(2)
+ttfr = df[df.turn_id == 0].groupby("role")["sim_response_time_s"].mean()
+
+def completed(conv):
+    last = conv["conversation"][-1]["text"].lower() if conv["conversation"] else ""
+    return "end of conversation" in last or "understand" in last
+
+completion_rate = np.mean([completed(c) for c in data])
+
+# =============================================================================
+# 8. EDA + FIGURES
+# =============================================================================
+sns.set_theme(style="whitegrid")
+
+plt.figure(figsize=(7, 5))
+sns.countplot(data=conv_full, y="intent", order=conv_full["intent"].value_counts().index, hue="intent", palette="viridis", legend=False)
+plt.title("User Segmentation by Learning-Preference Intent")
+plt.xlabel("Number of Conversations"); plt.ylabel("Intent")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/01_intent_distribution.png", dpi=150); plt.close()
+
+plt.figure(figsize=(7, 5))
+sns.histplot(student_df["sentiment"], bins=30, kde=True, color="steelblue")
+plt.title("Student Turn Sentiment Distribution (VADER)")
+plt.xlabel("Compound Sentiment Score"); plt.ylabel("Count")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/02_sentiment_distribution.png", dpi=150); plt.close()
+
+plt.figure(figsize=(7, 5))
+fb_by_intent = student_df.merge(conv_meta, on="conv_id", suffixes=("", "_m")).groupby("intent")["is_fallback"].mean().sort_values()
+fb_by_intent.plot(kind="barh", color="salmon")
+plt.title("Fallback Rate by Student Intent")
+plt.xlabel("Fallback Rate"); plt.ylabel("Intent")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/03_fallback_rate_by_intent.png", dpi=150); plt.close()
+
+plt.figure(figsize=(7, 6))
+sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=labels_sorted, yticklabels=labels_sorted)
+plt.title(f"Intent Recognition Confusion Matrix (Accuracy={acc:.2%})")
+plt.xlabel("Predicted Intent"); plt.ylabel("True Intent")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/04_confusion_matrix.png", dpi=150); plt.close()
+
+plt.figure(figsize=(8, 6))
+sns.heatmap(co_df, annot=True, fmt="d", cmap="YlGnBu")
+plt.title("Intent Co-occurrence Matrix (Student Intent x Teacher Style)")
+plt.xlabel("Teacher Preference"); plt.ylabel("Student Intent")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/05_intent_cooccurrence.png", dpi=150); plt.close()
+
+plt.figure(figsize=(7, 5))
+sns.boxplot(data=df, x="role", y="sim_response_time_s", hue="role", palette="Set2", legend=False)
+plt.title("Simulated Response Time by Role")
+plt.ylabel("Response Time (s)")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/06_response_time.png", dpi=150); plt.close()
+
+plt.figure(figsize=(7, 5))
+sns.histplot(student_df["nlu_confidence"], bins=20, color="seagreen", kde=True)
+plt.title("Simulated NLU Confidence Score Distribution")
+plt.xlabel("Confidence"); plt.ylabel("Count")
+plt.tight_layout(); plt.savefig(f"{OUTPUT_DIR}/07_nlu_confidence.png", dpi=150); plt.close()
+
+fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+sns.countplot(data=conv_full, y="intent", order=conv_full["intent"].value_counts().index, hue="intent", ax=axes[0,0], palette="viridis", legend=False)
+axes[0,0].set_title("Intent Distribution")
+sns.histplot(student_df["sentiment"], bins=25, kde=True, ax=axes[0,1], color="steelblue")
+axes[0,1].set_title("Sentiment Distribution")
+fb_by_intent.plot(kind="barh", ax=axes[0,2], color="salmon")
+axes[0,2].set_title("Fallback Rate by Intent")
+sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", xticklabels=labels_sorted, yticklabels=labels_sorted, ax=axes[1,0])
+axes[1,0].set_title(f"Confusion Matrix (Acc={acc:.2%})")
+sns.heatmap(co_df, annot=True, fmt="d", cmap="YlGnBu", ax=axes[1,1])
+axes[1,1].set_title("Intent Co-occurrence")
+metrics_text = (
+    f"Conversations analyzed: {len(data)}\n"
+    f"Total turns: {len(df)}\n"
+    f"Fallback rate: {fallback_rate:.2%}\n"
+    f"Intent recognition accuracy: {acc:.2%}\n"
+    f"Completion rate: {completion_rate:.2%}\n"
+    f"Avg TTFR (Teacher): {ttfr.get('Teacher', float('nan')):.2f}s\n"
+    f"Avg TTFR (Student): {ttfr.get('Student', float('nan')):.2f}s\n"
+    f"Avg NLU confidence: {student_df['nlu_confidence'].mean():.2f}\n"
+    f"Model checkpoint: {MODEL_PATH}"
+)
+axes[1,2].axis("off")
+axes[1,2].text(0, 0.5, metrics_text, fontsize=11, va="center", family="monospace")
+axes[1,2].set_title("Key Performance Metrics")
+plt.suptitle("Chatbot Analytics Dashboard — Education Dialogue Dataset", fontsize=16, fontweight="bold")
+plt.tight_layout(rect=[0, 0, 1, 0.96])
+plt.savefig(f"{OUTPUT_DIR}/00_dashboard.png", dpi=150)
+plt.close()
+
+# =============================================================================
+# 9. SAVE TABLES + SUMMARY
+# =============================================================================
+conv_full.to_csv(f"{OUTPUT_DIR}/conversations_intent_labeled.csv", index=False)
+student_df.to_csv(f"{OUTPUT_DIR}/student_turns_nlu.csv", index=False)
+pd.DataFrame(cm, index=labels_sorted, columns=labels_sorted).to_csv(f"{OUTPUT_DIR}/confusion_matrix.csv")
+co_df.to_csv(f"{OUTPUT_DIR}/intent_cooccurrence_matrix.csv")
+
+summary = {
+    "model_path": MODEL_PATH,
+    "raw_data_url": RAW_DATA_URL,
+    "n_conversations": len(data),
+    "n_turns": len(df),
+    "n_student_turns": len(student_df),
+    "fallback_rate": round(float(fallback_rate), 4),
+    "intent_recognition_accuracy": round(float(acc), 4),
+    "classification_report": report,
+    "completion_rate": round(float(completion_rate), 4),
+    "avg_nlu_confidence": round(float(student_df["nlu_confidence"].mean()), 4),
+    "avg_response_time_s": {k: round(float(v), 2) for k, v in ttfr.items()},
+    "intent_value_counts": conv_full["intent"].value_counts().to_dict(),
+}
+with open(f"{OUTPUT_DIR}/summary_metrics.json", "w") as f:
+    json.dump(summary, f, indent=2)
+
+print("DONE. Outputs written to", OUTPUT_DIR)

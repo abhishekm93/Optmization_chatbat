@@ -1,0 +1,59 @@
+{
+  "model_path": "models/20260619-195221-unsorted-displacement.tar.gz",
+  "raw_data_url": "https://raw.githubusercontent.com/google-research-datasets/Education-Dialogue-Dataset/main/conversations_train1.json",
+  "n_conversations": 2000,
+  "n_turns": 30924,
+  "n_student_turns": 14862,
+  "fallback_rate": 0.1667,
+  "intent_recognition_accuracy": 0.858,
+  "classification_report": {
+    "creative_storytelling": {
+      "precision": 0.9487179487179487,
+      "recall": 0.8951612903225806,
+      "f1-score": 0.921161825726141,
+      "support": 124
+    },
+    "discussion_based": {
+      "precision": 0.8512396694214877,
+      "recall": 0.824,
+      "f1-score": 0.83739837398374,
+      "support": 125
+    },
+    "hands_on": {
+      "precision": 0.7841726618705036,
+      "recall": 0.8650793650793651,
+      "f1-score": 0.8226415094339623,
+      "support": 126
+    },
+    "lecture_based": {
+      "precision": 0.8617886178861789,
+      "recall": 0.848,
+      "f1-score": 0.8548387096774194,
+      "support": 125
+    },
+    "accuracy": 0.858,
+    "macro avg": {
+      "precision": 0.8614797244740297,
+      "recall": 0.8580601638504863,
+      "f1-score": 0.8590101047053157,
+      "support": 500
+    },
+    "weighted avg": {
+      "precision": 0.8611506339003349,
+      "recall": 0.858,
+      "f1-score": 0.8588130640727313,
+      "support": 500
+    }
+  },
+  "completion_rate": 0.837,
+  "avg_nlu_confidence": 0.7956,
+  "avg_response_time_s": {
+    "Teacher": 5.65
+  },
+  "intent_value_counts": {
+    "hands_on": 505,
+    "lecture_based": 502,
+    "discussion_based": 498,
+    "creative_storytelling": 495
+  }
+}

@@ -1,0 +1,34 @@
+{
+    "labels": [
+        "bot_challenge",
+        "goodbye",
+        "greet",
+        "query_knowledge_base"
+    ],
+    "matrix": [
+        [
+            0,
+            0,
+            0,
+            2
+        ],
+        [
+            0,
+            0,
+            0,
+            124
+        ],
+        [
+            2,
+            0,
+            3,
+            91
+        ],
+        [
+            35,
+            7,
+            75,
+            2026
+        ]
+    ]
+}
